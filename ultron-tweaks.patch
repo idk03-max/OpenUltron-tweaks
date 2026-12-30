@@ -538,7 +538,7 @@ index ba8f40c..e46cd2e 100644
 +    }
  }
 diff --git a/frontend/src/components/PhoneSettings.test.tsx b/frontend/src/components/PhoneSettings.test.tsx
-index e8ca2bc..e491f3e 100644
+index e8ca2bc..6e84b23 100644
 --- a/frontend/src/components/PhoneSettings.test.tsx
 +++ b/frontend/src/components/PhoneSettings.test.tsx
 @@ -10,7 +10,8 @@ import { NOTES } from '../lib/releaseNotes';
@@ -551,11 +551,15 @@ index e8ca2bc..e491f3e 100644
  };
  const quiet: Props['updates'] = { mine: '1.0.6', update: null, step: 'none', percent: 0, error: '', open: false, close: vi.fn(), go: vi.fn(), show: vi.fn(), check: vi.fn() };
  const color = (label: string) => ({ label, c: '#f00' });
-@@ -44,21 +45,23 @@ it('keeps every setting reachable', () => {
+@@ -43,26 +44,31 @@ it('marks About and help when a new version is out', () => {
+ it('keeps every setting reachable', () => {
    const linked = { linked: true, adhd: false };
    const on: [SettingsPage, string[], Partial<Props>?][] = [
-     ['ai', ['OpenRouter', 'NVIDIA', 'Google', 'Claude', 'OpenAI', 'Gemma on this phone', 'Another AI']],
+-    ['ai', ['OpenRouter', 'NVIDIA', 'Google', 'Claude', 'OpenAI', 'Gemma on this phone', 'Another AI']],
 -    ['gemma', ['Download (2.5 GB']],
++    ['ai', ['OpenRouter', 'NVIDIA', 'Google', 'Claude', 'OpenAI', 'Gemini models', 'Gemma on this phone', 'Another AI']],
++    ['gemini', ['Gemini model', 'Thinking level', 'Gemini Helium', 'Gemini 4 Hydrogen', 'Gemini 4 Neon', 'Gemini 4 Carbon', 'Extra (xhigh)', 'Free and Paid API tiers', 'Paid API tier only']],
++    ['gemini', ['clamped from Extra (xhigh) for Gemini 4 Carbon'], { link: { ...loadLink(), googleModel: 'gemini-4-carbon', googleThinking: 'xhigh' } }],
 +    ['gemma', ['Download (2.5 GB', 'Download now (any network)', 'Settings → AI and keys → Gemma on this phone']],
      ['other', ['API key', 'Model', 'API address']],
      ['pc', ['Standalone', 'Linked to my PC']],
@@ -578,11 +582,20 @@ index e8ca2bc..e491f3e 100644
  });
  
  it('goes back one page at a time', () => {
+   expect(pageBefore('notes')).toBe('about');
++  expect(pageBefore('gemini')).toBe('ai');
+   expect(pageBefore('gemma')).toBe('ai');
+   expect(pageBefore('look')).toBe('menu');
+   expect(pageBefore('menu')).toBeNull();
 diff --git a/frontend/src/components/PhoneSettings.tsx b/frontend/src/components/PhoneSettings.tsx
-index d0d1845..a036c5c 100644
+index d0d1845..58c6d96 100644
 --- a/frontend/src/components/PhoneSettings.tsx
 +++ b/frontend/src/components/PhoneSettings.tsx
-@@ -4,6 +4,7 @@ import { cloudNames, errorText, openKeyPage } from '../lib/brain';
+@@ -1,9 +1,10 @@
+ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+ import { ArrowLeft, AudioLines, ChevronRight, CircleHelp, ExternalLink, Heart, KeyRound, MessageSquareText, Monitor, Palette, type LucideIcon } from 'lucide-react';
+-import { cloudNames, errorText, openKeyPage } from '../lib/brain';
++import { cloudNames, errorText, findGeminiModel, GEMINI_MODELS, GEMINI_THINKING_LEVELS, openKeyPage, resolveGoogleThinking, type GeminiThinking } from '../lib/brain';
  import { onWebPhone, type PhoneLink } from '../lib/phone';
  import { NOTES, type Notes } from '../lib/releaseNotes';
  import type { License } from '../lib/license';
@@ -590,7 +603,25 @@ index d0d1845..a036c5c 100644
  import type { Settings } from '../pages/UltronPage';
  import { OtherAi, PhoneLinkSettings, WebLinkSettings } from './PhoneLink';
  import { GemmaStep, KeyStep, SETUP_CSS, useGemma } from './PhoneSetup';
-@@ -37,10 +38,17 @@ const LANGS: Record<Settings['lang'], string> = {
+@@ -13,14 +14,15 @@ import { UpdateRow, type UpdateState } from './PhoneUpdate';
+  * Settings on the phone, laid out like Android's own: a short menu with the current value under
+  * each name, every topic on its own page, and "About and help" last. The PC keeps its drawer.
+  */
+-export type SettingsPage = 'menu' | 'ai' | 'gemma' | 'other' | 'pc' | 'voice' | 'talk' | 'look' | 'support' | 'about' | 'help' | 'notes';
+-const PARENT: Partial<Record<SettingsPage, SettingsPage>> = { gemma: 'ai', other: 'ai', help: 'about', notes: 'about' };
++export type SettingsPage = 'menu' | 'ai' | 'gemini' | 'gemma' | 'other' | 'pc' | 'voice' | 'talk' | 'look' | 'support' | 'about' | 'help' | 'notes';
++const PARENT: Partial<Record<SettingsPage, SettingsPage>> = { gemini: 'ai', gemma: 'ai', other: 'ai', help: 'about', notes: 'about' };
+ /** Where "back" goes; null closes Settings. */
+ export const pageBefore = (page: SettingsPage): SettingsPage | null => (page === 'menu' ? null : PARENT[page] ?? 'menu');
+ 
+ const TITLES: Record<SettingsPage, string> = {
+   menu: 'Settings',
+   ai: 'AI and keys',
++  gemini: 'Gemini models',
+   gemma: 'Gemma on this phone',
+   other: 'Another AI',
+   pc: 'Your PC',
+@@ -37,10 +39,17 @@ const LANGS: Record<Settings['lang'], string> = {
    'en-GB': 'English (UK)',
    'en-US': 'English (US)',
    'hi-IN': 'Hindi',
@@ -608,7 +639,7 @@ index d0d1845..a036c5c 100644
  type LookId = Settings['orb'] | 'humanoid';
  const LOOKS: [LookId, string, string][] = [
    ['neural', 'Neural orb', 'The red orb that reacts to everything. Ultron’s own'],
-@@ -90,16 +98,37 @@ export function PhoneSettings(p: Props) {
+@@ -90,16 +99,37 @@ export function PhoneSettings(p: Props) {
    const gemma = useGemma();
    const title = useRef<HTMLHeadingElement>(null);
    const body = useRef<HTMLElement>(null);
@@ -646,11 +677,16 @@ index d0d1845..a036c5c 100644
  
    return (
      <aside ref={body} className="jv-drawer ps" role="dialog" aria-modal="true" aria-labelledby="ps-title">
-@@ -131,7 +160,21 @@ export function PhoneSettings(p: Props) {
+@@ -131,11 +161,31 @@ export function PhoneSettings(p: Props) {
            <>
              <div className="pu ps-pu"><KeyStep link={link} onSave={p.onSave} /></div>
              <Card>
 -              <Row name="Gemma on this phone" now={gemma?.state === 'ready' ? 'Ready, works without internet' : 'Private and free, no key. 2.5 GB'} onClick={() => go('gemma')} />
++              <Row
++                name="Gemini models"
++                now={geminiSummary(link)}
++                onClick={() => go('gemini')}
++              />
 +              <Row
 +                name="Gemma on this phone"
 +                now={
@@ -669,7 +705,12 @@ index d0d1845..a036c5c 100644
                <Row name="Another AI" now={link.cloudKey ? 'Key added' : 'Any service with an OpenAI-style address'} onClick={() => go('other')} />
              </Card>
            </>
-@@ -201,6 +244,37 @@ export function PhoneSettings(p: Props) {
+         )}
++        {page === 'gemini' && <GeminiSettings link={link} onSave={p.onSave} />}
+         {page === 'gemma' && <div className="pu ps-pu"><GemmaStep link={link} gemma={gemma} onSave={p.onSave} /></div>}
+         {page === 'other' && <OtherAi link={link} onChange={p.onLink} onSave={p.onSave} />}
+ 
+@@ -201,6 +251,37 @@ export function PhoneSettings(p: Props) {
              <Card>
                <Switch name="Say “Ultron” to start" now="Follow-ups within 30 seconds don’t need it" on={s.wakeWord} onFlip={(on) => update({ wakeWord: on })} />
              </Card>
@@ -707,7 +748,7 @@ index d0d1845..a036c5c 100644
            </>
          )}
  
-@@ -258,9 +332,9 @@ export function PhoneSettings(p: Props) {
+@@ -258,9 +339,9 @@ export function PhoneSettings(p: Props) {
                {!web && <Row name="What’s new" now="What changed in each version" onClick={() => go('notes')} />}
                <Row name="What you can say" now="Examples for everything Ultron does" onClick={() => go('help')} />
              </Card>
@@ -719,11 +760,107 @@ index d0d1845..a036c5c 100644
              <Reset onReset={p.onReset} />
            </>
          )}
+@@ -394,6 +475,87 @@ function Support({ supporter, onKey, onSupport }: { supporter: Props['supporter'
+   );
+ }
+ 
++const THINKING_LABELS: Record<GeminiThinking, string> = {
++  minimal: 'Minimal',
++  low: 'Low',
++  medium: 'Medium',
++  high: 'High',
++  xhigh: 'Extra (xhigh)',
++  none: 'Off',
++};
++
++function geminiSummary(link: PhoneLink): string {
++  const model = link.googleModel ? findGeminiModel(link.googleModel) : undefined;
++  const thinking = THINKING_LABELS[link.googleThinking ?? 'low'] ?? 'Low';
++  return model ? `${model.label} · ${thinking}` : `Auto (Flash-Lite → Helium → Hydrogen) · ${thinking}`;
++}
++
++function GeminiSettings({ link, onSave }: { link: PhoneLink; onSave: (l: PhoneLink) => void }) {
++  const selected = link.googleModel ? findGeminiModel(link.googleModel) : undefined;
++  const requested: GeminiThinking = link.googleThinking ?? 'low';
++  const effective = selected ? resolveGoogleThinking(selected.id, requested) : resolveGoogleThinking('gemini-3.5-flash-lite', requested);
++  const freeModels = GEMINI_MODELS.filter((m) => m.tier === 'free');
++  const paidModels = GEMINI_MODELS.filter((m) => m.tier === 'paid');
++  const supportedLabel = selected
++    ? selected.thinkingLevels.map((l) => THINKING_LABELS[l]).join(', ')
++    : 'Clamped automatically per fallback model';
++
++  return (
++    <>
++      <label>
++        Gemini model
++        <select value={selected?.id ?? ''} onChange={(e) => onSave({ ...link, googleModel: e.target.value })}>
++          <option value="">Auto (Flash-Lite → Helium → Hydrogen → 3.8 Flash)</option>
++          <optgroup label="Free and Paid API tiers">
++            {freeModels.map((m) => (
++              <option key={m.id} value={m.id}>{m.label} ({m.id})</option>
++            ))}
++          </optgroup>
++          <optgroup label="Paid API tier only (billing required)">
++            {paidModels.map((m) => (
++              <option key={m.id} value={m.id}>{m.label} ({m.id})</option>
++            ))}
++          </optgroup>
++        </select>
++      </label>
++      <label>
++        Thinking level
++        <select value={requested} onChange={(e) => onSave({ ...link, googleThinking: e.target.value as GeminiThinking })}>
++          {GEMINI_THINKING_LEVELS.map((t) => {
++            const supported = !selected || selected.thinkingLevels.includes(t.id);
++            return (
++              <option key={t.id} value={t.id} disabled={!supported}>
++                {t.label}{supported ? '' : ' (not supported by this model)'}
++              </option>
++            );
++          })}
++        </select>
++      </label>
++      <Card>
++        <div className="ps-text">
++          <b>{selected ? selected.label : 'Auto fallback order'}</b>
++          <p>{selected ? selected.note : 'Starts with fast Gemini 3.5 Flash-Lite, then falls back through Helium, Hydrogen, and 3.8 Flash if busy. Pilot starts with Helium and Hydrogen.'}</p>
++        </div>
++        <div className="ps-text">
++          <b>Tier & speed</b>
++          <p>{selected ? `${selected.tier === 'paid' ? 'Paid API tier only (requires billing in Google AI Studio)' : 'Free and Paid API tiers'} · ${selected.speed} · ${selected.context} context` : 'All Auto models work on both Free and Paid API tiers.'}</p>
++        </div>
++        <div className="ps-text">
++          <b>Thinking used</b>
++          <p>
++            {THINKING_LABELS[effective]}
++            {effective !== requested ? ` (clamped from ${THINKING_LABELS[requested]} for ${selected?.label ?? 'fallback'})` : ''}
++            {` · Supported: ${supportedLabel}`}
++          </p>
++        </div>
++      </Card>
++      <p className="jv-hint">
++        Extra (xhigh) thinks much deeper on Gemini Helium, Hydrogen, and Neon, but responds slower and uses more quota. Voice replies stay fast on Low; output limits scale up automatically so thinking doesn’t cut off answers. Live-only audio, image, video, music, embedding, and deprecated models are excluded.
++      </p>
++    </>
++  );
++}
++
+ const CSS = `
+ .jv-phone .jv-drawer.ps{position:fixed;inset:0;z-index:10;display:block;color-scheme:dark;padding-top:0;animation:ps-in .22s cubic-bezier(.2,.8,.2,1)}
+ .ps-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;max-width:640px;margin:0 auto;padding:max(env(safe-area-inset-top),36px) 0 14px;background:#0d0404}
 diff --git a/frontend/src/components/PhoneSetup.tsx b/frontend/src/components/PhoneSetup.tsx
-index b87ba69..57d41df 100644
+index b87ba69..c9d0c1c 100644
 --- a/frontend/src/components/PhoneSetup.tsx
 +++ b/frontend/src/components/PhoneSetup.tsx
-@@ -197,23 +197,33 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
+@@ -170,6 +170,7 @@ export function KeyStep({ link, onSave }: { link: PhoneLink; onSave: (l: PhoneLi
+                 <ol>
+                   <li>
+                     Open {name} and sign in. {SIGN_IN[b]}
++                    {b === 'google' && ' Pick Helium, Hydrogen, Neon, Carbon, Flash or Pro anytime in Settings → AI and keys → Gemini models.'}
+                     <button className="jv-reset jv-go" onClick={() => void openKeyPage(b).catch((e) => setNote(errorText(e)))}>Open {name}</button>
+                   </li>
+                   <li>Tap <b>{MAKE[b]}</b>, give it any name, then copy the key.</li>
+@@ -197,23 +198,33 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
    const [note, setNote] = useState('');
    const s = gemma?.state ?? 'none';
    const pct = Math.min(100, Math.round((gemma?.done ?? 0) * 100));
@@ -761,7 +898,7 @@ index b87ba69..57d41df 100644
          </>
        )}
        {s === 'ready' && (
-@@ -228,6 +238,7 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
+@@ -228,6 +239,7 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
        {s !== 'none' && s !== 'checking' && (
          <button className="jv-reset" onClick={() => void gemmaDelete()}>{s === 'ready' ? 'Remove it (frees 2.5 GB)' : 'Cancel'}</button>
        )}
@@ -769,11 +906,327 @@ index b87ba69..57d41df 100644
        <p role="alert">{note}</p>
      </>
    );
+diff --git a/frontend/src/lib/brain.test.ts b/frontend/src/lib/brain.test.ts
+index 3517bfb..b4d58d0 100644
+--- a/frontend/src/lib/brain.test.ts
++++ b/frontend/src/lib/brain.test.ts
+@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({
+   invoke: async (c: string, a: Record<string, unknown>) => (native.calls.push([c, a]), native.reply(c, a)),
+ }));
+ 
+-import { answer, copyPcKeys, forgetPaidPcKeys, gemmaArgs, keyOwner, pcKeys, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
++import { answer, copyPcKeys, forgetPaidPcKeys, GEMINI_MODELS, gemmaArgs, googleMaxTokens, keyOwner, pcKeys, resolveGoogleThinking, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
+ import { loadLink } from './phone';
+ 
+ const NV = `nvapi-${'a'.repeat(40)}`;
+@@ -198,3 +198,66 @@ it('says what to do when it fails', async () => {
+   native.reply = (c) => { if (c.endsWith('|cloud')) throw '429'; }; // busy, but the key is right
+   expect(await tryKey(link, 'nvidia', NV)).toBe('');
+ });
++
++describe('Gemini models and thinking levels', () => {
++  it('lists active chat/multimodal models including Helium and Hydrogen without deprecated ones', () => {
++    const ids = GEMINI_MODELS.map((m) => m.id);
++    for (const id of [
++      'gemini-helium',
++      'gemini-4-hydrogen',
++      'gemini-4-neon',
++      'gemini-4-carbon',
++      'gemini-3.8-flash',
++      'gemini-3.6-flash',
++      'gemini-3.5-flash-lite',
++      'gemini-3.1-flash-lite',
++      'gemini-3.1-pro-preview',
++      'gemini-3-flash-preview',
++      'gemini-2.5-flash-lite',
++    ]) {
++      expect(ids).toContain(id);
++    }
++    expect(ids).not.toContain('gemini-4-argon');
++    expect(ids).not.toContain('gemini-2.5-pro');
++    expect(ids).not.toContain('gemini-2.5-flash');
++  });
++
++  it('routes selected Helium with xhigh first and clamps unsupported fallback models', () => {
++    const r = routes({ ...link, google: GO, googleModel: 'gemini-helium', googleThinking: 'xhigh' }, {}, ask, null, false);
++    const byModel = r.map((x) => ('body' in x ? [x.body.model, x.body.reasoning_effort, x.body.max_tokens] : []));
++    expect(byModel).toEqual([
++      ['gemini-helium', 'xhigh', 65536],
++      ['gemini-3.5-flash-lite', 'high', 32768],
++      ['gemini-4-hydrogen', 'xhigh', 65536],
++      ['gemini-3.8-flash', 'high', 32768],
++    ]);
++  });
++
++  it('clamps minimal on Hydrogen and none across Gemini 3/4 and 2.5 Flash-Lite', () => {
++    expect(resolveGoogleThinking('gemini-4-hydrogen', 'minimal')).toBe('low');
++    expect(resolveGoogleThinking('gemini-helium', 'minimal')).toBe('minimal');
++    expect(resolveGoogleThinking('gemini-4-carbon', 'xhigh')).toBe('high');
++    expect(resolveGoogleThinking('gemini-2.5-flash-lite', 'none')).toBe('none');
++    expect(resolveGoogleThinking('gemini-helium', 'none')).toBe('minimal');
++    expect(resolveGoogleThinking('gemini-3.8-flash', 'none')).toBe('low');
++    expect(googleMaxTokens('low')).toBe(2000);
++    expect(googleMaxTokens('medium')).toBe(8192);
++    expect(googleMaxTokens('high')).toBe(32768);
++    expect(googleMaxTokens('xhigh')).toBe(65536);
++  });
++
++  it('caps Pilot thinking at medium so screen control stays responsive', () => {
++    const r = routes({ ...link, google: GO, googleModel: 'gemini-helium', googleThinking: 'xhigh' }, {}, [], null, false, { temperature: 0 }, true);
++    expect(r[0]).toMatchObject({ body: { model: 'gemini-helium', reasoning_effort: 'medium', max_tokens: 8192 } });
++  });
++
++  it('validates Google keys against the fast free-tier default instead of a paid selection or xhigh', async () => {
++    const seen: Record<string, unknown>[] = [];
++    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
++      seen.push(JSON.parse(String(init.body)));
++      return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: 'OK' } }] })}\n\n`);
++    });
++    expect(await tryKey({ ...link, googleModel: 'gemini-4-carbon', googleThinking: 'xhigh' }, 'google', GO)).toBe('');
++    expect(seen[0]).toMatchObject({ model: 'gemini-3.5-flash-lite', reasoning_effort: 'low', max_tokens: 2000 });
++  });
++});
 diff --git a/frontend/src/lib/brain.ts b/frontend/src/lib/brain.ts
-index 3ead65f..7523e12 100644
+index 3ead65f..bda1bf6 100644
 --- a/frontend/src/lib/brain.ts
 +++ b/frontend/src/lib/brain.ts
-@@ -272,7 +272,7 @@ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise
+@@ -17,7 +17,166 @@ export const FREE: Provider[] = ['nvidia', 'openrouter', 'google'];
+ export type AiKeys = VaultPcKeys;
+ export type Route = { name: string; url: string; key: string; body: Record<string, unknown> } | { name: 'Gemma' };
+ 
+-// Checked 2026-12-21. The free ones are tried in this order. `sees`: the ones for pictures.
++export type GeminiThinking = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
++
++export type GeminiModel = {
++  id: string;
++  label: string;
++  note: string;
++  tier: 'free' | 'paid';
++  speed: string;
++  context: string;
++  thinkingLevels: readonly GeminiThinking[];
++  defaultThinking: GeminiThinking;
++};
++
++export const GEMINI_THINKING_LEVELS: readonly { id: GeminiThinking; label: string; note: string }[] = [
++  { id: 'minimal', label: 'Minimal', note: 'Fastest near-off thinking (Helium, 3.6 Flash, 3.5/3.1 Flash-Lite, 3 Flash)' },
++  { id: 'low', label: 'Low', note: 'Fast replies, best for everyday voice chat' },
++  { id: 'medium', label: 'Medium', note: 'Balanced speed and reasoning' },
++  { id: 'high', label: 'High', note: 'Deeper reasoning; slower and uses more tokens' },
++  { id: 'xhigh', label: 'Extra (xhigh)', note: 'Deepest reasoning on Helium, Hydrogen & Neon; slowest' },
++  { id: 'none', label: 'Off', note: 'Disables thinking (Gemini 2.5 Flash-Lite only)' },
++];
++
++// Verified against https://aistudio.google.com/docs/models, /thinking, /openai, /deprecations (2026-12-30).
++// Excludes Live WebSocket-only, TTS, Transcribe, image/video/music generation, embeddings, and deprecated models.
++export const GEMINI_MODELS: readonly GeminiModel[] = [
++  {
++    id: 'gemini-helium',
++    label: 'Gemini Helium',
++    note: 'Latest fast flagship for everyday tasks, vision & agents',
++    tier: 'free',
++    speed: 'Fast',
++    context: '1M unified',
++    thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
++    defaultThinking: 'high',
++  },
++  {
++    id: 'gemini-4-hydrogen',
++    label: 'Gemini 4 Hydrogen',
++    note: 'Everyday coding, agents & multimodal workflows',
++    tier: 'free',
++    speed: 'Fast',
++    context: '1M unified',
++    thinkingLevels: ['low', 'medium', 'high', 'xhigh'],
++    defaultThinking: 'high',
++  },
++  {
++    id: 'gemini-3.8-flash',
++    label: 'Gemini 3.8 Flash',
++    note: 'Previous-gen Flash for coding & complex workflows',
++    tier: 'free',
++    speed: 'Fast',
++    context: '1M input',
++    thinkingLevels: ['low', 'medium', 'high'],
++    defaultThinking: 'medium',
++  },
++  {
++    id: 'gemini-3.6-flash',
++    label: 'Gemini 3.6 Flash',
++    note: 'Balanced speed and multimodal everyday tasks',
++    tier: 'free',
++    speed: 'Fast',
++    context: '1M input',
++    thinkingLevels: ['minimal', 'low', 'medium', 'high'],
++    defaultThinking: 'medium',
++  },
++  {
++    id: 'gemini-3.5-flash-lite',
++    label: 'Gemini 3.5 Flash-Lite',
++    note: 'Fastest low-cost model for high-volume & quick voice chat',
++    tier: 'free',
++    speed: 'Fastest',
++    context: '1M input',
++    thinkingLevels: ['minimal', 'low', 'medium', 'high'],
++    defaultThinking: 'minimal',
++  },
++  {
++    id: 'gemini-3.1-flash-lite',
++    label: 'Gemini 3.1 Flash-Lite',
++    note: 'Lightweight Flash model (scheduled sunset May 2027)',
++    tier: 'free',
++    speed: 'Fastest',
++    context: '1M input',
++    thinkingLevels: ['minimal', 'low', 'medium', 'high'],
++    defaultThinking: 'minimal',
++  },
++  {
++    id: 'gemini-3-flash-preview',
++    label: 'Gemini 3 Flash (Preview)',
++    note: 'Preview Flash model (3.6 Flash recommended)',
++    tier: 'free',
++    speed: 'Fast',
++    context: '1M input',
++    thinkingLevels: ['minimal', 'low', 'medium', 'high'],
++    defaultThinking: 'high',
++  },
++  {
++    id: 'gemini-2.5-flash-lite',
++    label: 'Gemini 2.5 Flash-Lite',
++    note: 'Budget 2.5 model; supports turning thinking Off',
++    tier: 'free',
++    speed: 'Fastest',
++    context: '1M input',
++    thinkingLevels: ['none', 'low', 'medium', 'high'],
++    defaultThinking: 'none',
++  },
++  {
++    id: 'gemini-4-neon',
++    label: 'Gemini 4 Neon',
++    note: 'Paid API only — frontier engineering & science',
++    tier: 'paid',
++    speed: 'Moderate',
++    context: '1M unified',
++    thinkingLevels: ['low', 'medium', 'high', 'xhigh'],
++    defaultThinking: 'high',
++  },
++  {
++    id: 'gemini-4-carbon',
++    label: 'Gemini 4 Carbon',
++    note: 'Paid API only — deepest reasoning & verification',
++    tier: 'paid',
++    speed: 'Deliberate',
++    context: '1M unified',
++    thinkingLevels: ['low', 'medium', 'high'],
++    defaultThinking: 'medium',
++  },
++  {
++    id: 'gemini-3.1-pro-preview',
++    label: 'Gemini 3.1 Pro (Preview)',
++    note: 'Paid API only — previous Pro preview model',
++    tier: 'paid',
++    speed: 'Deliberate',
++    context: '1M input',
++    thinkingLevels: ['low', 'medium', 'high'],
++    defaultThinking: 'high',
++  },
++];
++
++export const findGeminiModel = (id: string): GeminiModel | undefined => GEMINI_MODELS.find((m) => m.id === id);
++
++/** Clamp a requested reasoning_effort to one the target Gemini model accepts on /v1beta/openai. */
++export function resolveGoogleThinking(modelId: string, requested?: GeminiThinking): GeminiThinking {
++  const want: GeminiThinking = requested ?? 'low';
++  const model = findGeminiModel(modelId);
++  if (!model) return want === 'xhigh' ? 'high' : want;
++  if (model.thinkingLevels.includes(want)) return want;
++  if (want === 'xhigh') return 'high';
++  if (want === 'minimal') return model.thinkingLevels.includes('none') ? 'none' : 'low';
++  if (want === 'none') return model.thinkingLevels.includes('minimal') ? 'minimal' : 'low';
++  return model.defaultThinking;
++}
++
++/** Headroom for silent thinking tokens, which count toward max_tokens on Gemini. */
++export function googleMaxTokens(level: GeminiThinking): number {
++  if (level === 'xhigh') return 65536;
++  if (level === 'high') return 32768;
++  if (level === 'medium') return 8192;
++  return 2000;
++}
++
++// Checked 2026-12-30. The free ones are tried in this order. `sees`: the ones for pictures.
+ // reasoning_effort none: answer now instead of thinking silently first.
+ // `drives`: the ones that find their way around a phone for Pilot (tested 2026-12-22; the light ones tap at random).
+ const CLOUDS: Record<Provider, { name: string; base: string; text: string[]; sees: string[]; drives?: string[]; more: object }> = {
+@@ -40,9 +199,9 @@ const CLOUDS: Record<Provider, { name: string; base: string; text: string[]; see
+   google: {
+     name: 'Google',
+     base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+-    text: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+-    sees: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+-    drives: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'], // lite: when flash is overloaded (issue #312)
++    text: ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
++    sees: ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
++    drives: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'], // lite: when larger models are overloaded (issue #312)
+     more: { reasoning_effort: 'low', max_tokens: 2000 }, // it can't stop thinking, and that counts as length
+   },
+   claude: {
+@@ -138,7 +297,22 @@ export function routes(link: PhoneLink, pc: AiKeys, messages: Msg[], image: stri
+   for (const p of link.paid && link.paid !== 'other' ? [link.paid, ...free] : free) {
+     const key = link[p] || pc[p];
+     const models = (pilot && CLOUDS[p].drives) || (image ? CLOUDS[p].sees : CLOUDS[p].text);
+-    if (key) for (const model of models) add(CLOUDS[p].name, { base: CLOUDS[p].base, key, model }, CLOUDS[p].more);
++    if (key) {
++      if (p === 'google') {
++        const chosen = link.googleModel && findGeminiModel(link.googleModel) ? link.googleModel : '';
++        const ordered = chosen ? [chosen, ...models.filter((m) => m !== chosen)] : models;
++        const wantThinking: GeminiThinking =
++          pilot && (link.googleThinking === 'high' || link.googleThinking === 'xhigh')
++            ? 'medium'
++            : (link.googleThinking ?? 'low');
++        for (const model of ordered) {
++          const effort = resolveGoogleThinking(model, wantThinking);
++          add(CLOUDS[p].name, { base: CLOUDS[p].base, key, model }, { reasoning_effort: effort, max_tokens: googleMaxTokens(effort) });
++        }
++      } else {
++        for (const model of models) add(CLOUDS[p].name, { base: CLOUDS[p].base, key, model }, CLOUDS[p].more);
++      }
++    }
+   }
+   if (!gemma) return cloud;
+   return link.gemmaFirst ? [{ name: 'Gemma' }, ...cloud] : [...cloud, { name: 'Gemma' }];
+@@ -221,11 +395,13 @@ export function gemmaArgs(messages: Msg[], image: string | null) {
+ }
+ 
+ const PATIENCE = 20_000; // a cloud that says nothing for this long hands over to the next
++const patienceFor = (body: Record<string, unknown>) =>
++  body.reasoning_effort === 'xhigh' ? 120_000 : body.reasoning_effort === 'high' ? 60_000 : PATIENCE;
+ 
+ export async function* answer(route: Route, messages: Msg[], image: string | null, signal: AbortSignal): AsyncGenerator<string> {
+   if (!('url' in route)) return yield* native('gemma', gemmaArgs(messages, image), signal);
+   const quiet = new AbortController();
+-  const timer = setTimeout(() => quiet.abort(new Error('slow')), PATIENCE);
++  const timer = setTimeout(() => quiet.abort(new Error('slow')), patienceFor(route.body));
+   const both = AbortSignal.any([signal, quiet.signal]);
+   const body = JSON.stringify({ ...route.body, stream: true });
+   try {
+@@ -261,7 +437,14 @@ export function why(name: string, e: unknown): string {
+ /** Try a new key with a tiny question. Returns '' when it works, else what to do. */
+ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise<string> {
+   const ask = [{ role: 'user', content: 'Say OK.' }];
+-  const [route] = routes({ ...link, cloudKey: '', nvidia: '', openrouter: '', google: '', claude: '', openai: '', [p]: key, off: [], paid: FREE.includes(p) ? '' : (p as Paid) }, {}, ask, null, false, { max_tokens: 8 });
++  const [route] = routes(
++    { ...link, cloudKey: '', nvidia: '', openrouter: '', google: '', claude: '', openai: '', googleModel: '', googleThinking: 'low', [p]: key, off: [], paid: FREE.includes(p) ? '' : (p as Paid) },
++    {},
++    ask,
++    null,
++    false,
++    { max_tokens: 8 },
++  );
+   try {
+     for await (const _ of answer(route, ask, null, AbortSignal.timeout(25_000))) break;
+     return '';
+@@ -272,7 +455,7 @@ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise
  }
  
  // ---------------------------------------------------------------------- gemma
@@ -782,7 +1235,7 @@ index 3ead65f..7523e12 100644
  export const gemmaState = (): Promise<GemmaState> =>
    invoke<GemmaState>('plugin:ultronbrain|gemmastatus').catch(() => ({ state: 'none', done: 0, lowMemory: false }) as GemmaState);
  /** Load Gemma before you ask, when it is the one that will answer. */
-@@ -281,12 +281,13 @@ export async function warmGemma(link: PhoneLink): Promise<void> {
+@@ -281,12 +464,13 @@ export async function warmGemma(link: PhoneLink): Promise<void> {
    if (g.state !== 'ready' || g.lowMemory) return;
    if (link.gemmaFirst || !navigator.onLine || !cloudNames(link).length) await invoke('plugin:ultronbrain|gemmawarm').catch(() => undefined);
  }
@@ -913,6 +1366,48 @@ index 899f8b1..9a033a7 100644
 +  if (words.some((w) => /[^\p{Script=Latin}\p{M}\u0900-\u097f\u0c00-\u0c7f]/u.test(w))) return ' Answer in the language of the user’s last message.';
    return ' The user just spoke English: answer this in English only, whatever language was used earlier.';
  }
+diff --git a/frontend/src/lib/phone.ts b/frontend/src/lib/phone.ts
+index 1698b43..4382000 100644
+--- a/frontend/src/lib/phone.ts
++++ b/frontend/src/lib/phone.ts
+@@ -16,7 +16,7 @@
+  */
+ import { invoke } from '@tauri-apps/api/core';
+ import { authHeaders, isTauri } from './api';
+-import { copyPcKeys, type Paid, type Provider } from './brain';
++import { copyPcKeys, type GeminiThinking, type Paid, type Provider } from './brain';
+ import { parseTailnetAddress } from './qr';
+ import { getLinkSecrets, LINK_SECRET_KEYS, saveLinkSecrets, useVault, type LinkSecrets } from './vault';
+ 
+@@ -35,6 +35,8 @@ export type PhoneLink = {
+   paid: Paid | ''; // the one paid AI you switched on, if any
+   off: Provider[]; // free ones you switched off
+   gemmaFirst: boolean;
++  googleModel: string; // '' = Auto fallback order; else a model ID from GEMINI_MODELS
++  googleThinking: GeminiThinking; // reasoning_effort sent to Google's OpenAI-compatible API
+ };
+ 
+ const LINK = 'ultron.phone';
+@@ -54,6 +56,8 @@ const DEFAULTS: PhoneLink = {
+   paid: '',
+   off: [],
+   gemmaFirst: false,
++  googleModel: '',
++  googleThinking: 'low',
+ };
+ 
+ /** An iPad asks for desktop pages and says it is a Mac; no Mac has a touch screen. */
+diff --git a/frontend/src/lib/pilot.test.ts b/frontend/src/lib/pilot.test.ts
+index db5b90a..fb57823 100644
+--- a/frontend/src/lib/pilot.test.ts
++++ b/frontend/src/lib/pilot.test.ts
+@@ -61,5 +61,5 @@ it('says what is missing', async () => {
+ 
+ it('has a second AI to ask when Google’s first one is overloaded', () => {
+   const google = pilotRoutes({ ...link, nvidia: '', google: 'AIza-fake' }, {}).map((r) => JSON.parse(r.body).model);
+-  expect(google).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
++  expect(google).toEqual(['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+ });
 diff --git a/frontend/src/pages/UltronPage.tsx b/frontend/src/pages/UltronPage.tsx
 index 52c62db..65cad61 100644
 --- a/frontend/src/pages/UltronPage.tsx
