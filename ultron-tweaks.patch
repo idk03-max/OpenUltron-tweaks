@@ -1,3 +1,244 @@
+diff --git a/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/BrainPlugin.kt b/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/BrainPlugin.kt
+index 2b0054d..aa80eb2 100644
+--- a/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/BrainPlugin.kt
++++ b/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/BrainPlugin.kt
+@@ -79,6 +79,12 @@ class VaultArgs {
+     var data: String = ""
+ }
+ 
++@InvokeArg
++class GemmaGetArgs {
++    var allowMetered: Boolean = false
++    var direct: Boolean = false
++}
++
+ /**
+  * Ultron's brain on the phone, without the PC.
+  * cloud: a chat request to an AI service that refuses calls from web pages (no CORS),
+@@ -147,6 +153,11 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+     private var engine: Engine? = null
+     private var onGpu = false
+     @Volatile private var checking = false
++    @Volatile private var directActive = false
++    @Volatile private var directCancel = false
++    @Volatile private var directBytes = 0L
++    @Volatile private var directError = ""
++    @Volatile private var directConn: HttpURLConnection? = null
+ 
+     /**
+      * The graphics chip is faster, but a bad driver can crash the whole app. Each risky step
+@@ -232,16 +243,122 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+         }
+     }
+ 
++    private fun cancelDirect() {
++        directCancel = true
++        val c = directConn
++        directConn = null
++        if (c != null) work.execute { runCatching { c.disconnect() } }
++    }
++
++    private fun downloadReason(status: Int, code: Int): String = when (status) {
++        DownloadManager.STATUS_PENDING -> "Waiting for Android DownloadManager to start (0%)."
++        DownloadManager.STATUS_PAUSED -> when (code) {
++            DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Paused waiting for unmetered Wi-Fi."
++            DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Paused: no network connection."
++            DownloadManager.PAUSED_WAITING_TO_RETRY -> "Paused: stalled, waiting to retry."
++            else -> "Paused by Android (code $code)."
++        }
++        DownloadManager.STATUS_FAILED -> when (code) {
++            DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Not enough storage space (needs 3 GB free)."
++            DownloadManager.ERROR_FILE_ERROR -> "Could not write download file to storage."
++            DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "Too many redirects from download server."
++            DownloadManager.ERROR_CANNOT_RESUME -> "Download could not resume. Try again."
++            DownloadManager.ERROR_HTTP_DATA_ERROR -> "Network error while downloading."
++            else -> "Download failed (code $code)."
++        }
++        else -> ""
++    }
++
+     @Command
+     fun gemmaget(invoke: Invoke) {
++        val args = invoke.parseArgs(GemmaGetArgs::class.java)
+         val dir = activity.getExternalFilesDir(null) ?: return invoke.reject("This phone has no storage for it")
++        cancelDirect()
++        directActive = false
++        directBytes = 0L
++        directError = ""
+         downloads.remove(prefs.getLong(ID, -1))
+         clearParts()
+         if (dir.usableSpace < SIZE + 500_000_000) return invoke.reject("Gemma needs 3 GB of free space. Clear some and try again.")
++        if (args.direct) {
++            val part = File(dir, "gemma.part")
++            directCancel = false
++            directActive = true
++            prefs.edit().remove(ID).remove(GPU_STRIKES).remove(FAILED).commit()
++            work.execute {
++                try {
++                    var current = MODEL_URL
++                    var conn: HttpURLConnection? = null
++                    for (hop in 0 until 6) {
++                        if (directCancel) return@execute
++                        val u = URL(current)
++                        if (u.protocol != "https") throw SecurityException("Non-HTTPS redirect blocked")
++                        val c = (u.openConnection() as HttpURLConnection).apply {
++                            instanceFollowRedirects = false
++                            connectTimeout = 20_000
++                            readTimeout = 30_000
++                            setRequestProperty("User-Agent", "OpenUltron-Android")
++                        }
++                        directConn = c
++                        val code = c.responseCode
++                        if (code in setOf(301, 302, 303, 307, 308)) {
++                            val next = c.getHeaderField("Location") ?: throw IllegalStateException("Redirect missing Location")
++                            c.disconnect()
++                            current = URL(u, next).toString()
++                            continue
++                        }
++                        if (code != HttpURLConnection.HTTP_OK) {
++                            c.disconnect()
++                            throw IllegalStateException("Server returned HTTP $code")
++                        }
++                        conn = c
++                        break
++                    }
++                    val active = conn ?: throw IllegalStateException("Too many redirects")
++                    active.inputStream.use { input ->
++                        part.outputStream().use { output ->
++                            val buf = ByteArray(1 shl 16)
++                            while (true) {
++                                if (directCancel) throw InterruptedException("Cancelled")
++                                val n = input.read(buf)
++                                if (n < 0) break
++                                output.write(buf, 0, n)
++                                directBytes += n
++                            }
++                        }
++                    }
++                    active.disconnect()
++                    directConn = null
++                    directActive = false
++                    check(part)
++                } catch (_: InterruptedException) {
++                    part.delete()
++                    directConn = null
++                    directActive = false
++                    directBytes = 0L
++                } catch (e: Exception) {
++                    if (!directCancel) {
++                        Log.w("Ultron", "Direct Gemma download failed", e)
++                        directError = "Direct download failed: ${e.message ?: e.javaClass.simpleName}"
++                        prefs.edit().putBoolean(FAILED, true).commit()
++                    }
++                    part.delete()
++                    directConn = null
++                    directActive = false
++                }
++            }
++            invoke.resolve()
++            return
++        }
+         val r = DownloadManager.Request(Uri.parse(MODEL_URL))
+             .setTitle("Gemma for Ultron")
+             .setDestinationInExternalFilesDir(activity, null, "gemma.part")
+-            .setAllowedOverMetered(false) // 2.5 GB: not on mobile data
++            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
++            .setAllowedOverMetered(args.allowMetered)
++            .setAllowedOverRoaming(args.allowMetered)
++        if (args.allowMetered) {
++            r.setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI or DownloadManager.Request.NETWORK_MOBILE)
++        }
+         prefs.edit().putLong(ID, downloads.enqueue(r)).remove(GPU_STRIKES).remove(FAILED).commit()
+         invoke.resolve()
+     }
+@@ -255,22 +372,39 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+         }.totalMem
+         out.put("lowMemory", ram < 5_500_000_000) // phones sold as "6 GB" report a little less
+         out.put("done", 0)
++        out.put("reason", "")
+         out.put("state", when {
+             model.exists() -> "ready"
+             checking -> "checking"
++            directActive -> {
++                out.put("done", (directBytes.toDouble() / SIZE).coerceIn(0.0, 1.0))
++                "loading"
++            }
++            directError.isNotEmpty() -> {
++                out.put("reason", directError)
++                "failed"
++            }
+             else -> downloads.query(DownloadManager.Query().setFilterById(prefs.getLong(ID, -1))).use { q ->
+                 fun num(column: String) = q.getLong(q.getColumnIndexOrThrow(column))
+                 if (!q.moveToFirst()) return@use if (prefs.getBoolean(FAILED, false)) "failed" else "none"
+                 out.put("done", num(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR).toDouble() / SIZE)
+-                when (num(DownloadManager.COLUMN_STATUS).toInt()) {
++                val status = num(DownloadManager.COLUMN_STATUS).toInt()
++                val reasonCode = runCatching { num(DownloadManager.COLUMN_REASON).toInt() }.getOrDefault(0)
++                when (status) {
+                     DownloadManager.STATUS_SUCCESSFUL -> {
+                         val at = Uri.parse(q.getString(q.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))).path!!
+                         check(File(at))
+                         "checking"
+                     }
+-                    DownloadManager.STATUS_FAILED -> "failed"
++                    DownloadManager.STATUS_FAILED -> {
++                        out.put("reason", downloadReason(status, reasonCode))
++                        "failed"
++                    }
+                     // Pending too: on Wi-Fi that counts as metered, Android waits without a word (#388).
+-                    DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> "waiting"
++                    DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> {
++                        out.put("reason", downloadReason(status, reasonCode))
++                        "waiting"
++                    }
+                     else -> "loading"
+                 }
+             }
+@@ -289,8 +423,14 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+                     while (true) { val n = f.read(buf); if (n < 0) break; sha.update(buf, 0, n) }
+                 }
+                 val ok = sha.digest().joinToString("") { "%02x".format(it) } == SHA256 && part.renameTo(model)
+-                if (!ok) prefs.edit().putBoolean(FAILED, true).commit()
++                if (!ok) {
++                    directError = "Downloaded file did not match the expected checksum. Try again."
++                    prefs.edit().putBoolean(FAILED, true).commit()
++                } else {
++                    directError = ""
++                }
+             } catch (_: Exception) {
++                directError = "Could not verify the downloaded file. Try again."
+                 prefs.edit().putBoolean(FAILED, true).commit()
+             } finally {
+                 downloads.remove(prefs.getLong(ID, -1)) // forgets the download; the renamed file stays
+@@ -301,8 +441,12 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+ 
+     @Command
+     fun gemmadelete(invoke: Invoke) {
++        cancelDirect()
+         work.execute {
+             synchronized(lock) {
++                directActive = false
++                directBytes = 0L
++                directError = ""
+                 engine?.close()
+                 engine = null
+                 downloads.remove(prefs.getLong(ID, -1))
+@@ -447,11 +591,12 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
+             "google" to "https://aistudio.google.com/apikey",
+             "claude" to "https://platform.claude.com/settings/keys",
+             "openai" to "https://platform.openai.com/api-keys",
+-            "star" to "https://github.com/codeWithNitish01/OpenUltron",
+-            "problem" to "https://github.com/codeWithNitish01/OpenUltron/issues/new",
+-            "releases" to "https://github.com/codeWithNitish01/OpenUltron/releases",
++            "star" to "https://github.com/idk03-max/OpenUltron-tweaks",
++            "problem" to "https://github.com/idk03-max/OpenUltron-tweaks/issues/new",
++            "releases" to "https://github.com/idk03-max/OpenUltron-tweaks/releases",
+             "privacy" to "https://github.com/codeWithNitish01/OpenUltron#privacy",
+             "credits" to "https://github.com/codeWithNitish01/OpenUltron/blob/main/android/CREDITS.md",
++            "github" to "https://github.com/idk03-max",
+             "instagram" to "https://www.instagram.com/mrashwathama",
+         )
+         // Gemma 4 E2B (Apache 2.0), text and pictures, pinned to one published version.
 diff --git a/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/PilotRules.kt b/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/PilotRules.kt
 index e61e6a5..fa056ae 100644
 --- a/android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/PilotRules.kt
@@ -297,7 +538,7 @@ index ba8f40c..e46cd2e 100644
 +    }
  }
 diff --git a/frontend/src/components/PhoneSettings.test.tsx b/frontend/src/components/PhoneSettings.test.tsx
-index e8ca2bc..fe7e971 100644
+index e8ca2bc..e491f3e 100644
 --- a/frontend/src/components/PhoneSettings.test.tsx
 +++ b/frontend/src/components/PhoneSettings.test.tsx
 @@ -10,7 +10,8 @@ import { NOTES } from '../lib/releaseNotes';
@@ -310,7 +551,12 @@ index e8ca2bc..fe7e971 100644
  };
  const quiet: Props['updates'] = { mine: '1.0.6', update: null, step: 'none', percent: 0, error: '', open: false, close: vi.fn(), go: vi.fn(), show: vi.fn(), check: vi.fn() };
  const color = (label: string) => ({ label, c: '#f00' });
-@@ -48,8 +49,9 @@ it('keeps every setting reachable', () => {
+@@ -44,21 +45,23 @@ it('keeps every setting reachable', () => {
+   const linked = { linked: true, adhd: false };
+   const on: [SettingsPage, string[], Partial<Props>?][] = [
+     ['ai', ['OpenRouter', 'NVIDIA', 'Google', 'Claude', 'OpenAI', 'Gemma on this phone', 'Another AI']],
+-    ['gemma', ['Download (2.5 GB']],
++    ['gemma', ['Download (2.5 GB', 'Download now (any network)', 'Settings → AI and keys → Gemma on this phone']],
      ['other', ['API key', 'Model', 'API address']],
      ['pc', ['Standalone', 'Linked to my PC']],
      ['pc', ['Your PC answers with'], linked],
@@ -321,7 +567,10 @@ index e8ca2bc..fe7e971 100644
      ['talk', ['Replies', 'Ultron calls you', 'Who made it']],
      ['talk', ['ADHD mode'], linked],
      ['look', ['Neural orb', 'Web orb', 'Humanoid', 'aria-label="Violet"']],
-@@ -59,6 +61,7 @@ it('keeps every setting reachable', () => {
+     ['support', ['Supporter key', 'Support Ultron']],
+-    ['about', ['Check for updates', 'What’s new', 'What you can say', 'Report a problem', 'Privacy', 'Source code', 'Credits', '@mrashwathama on Instagram', 'Open projects', 'Reset settings']],
++    ['about', ['Check for updates', 'What’s new', 'What you can say', 'Report a problem', 'Privacy', 'Source code', 'Credits', 'idk03-max', 'Open projects', 'Reset settings']],
+     ['notes', NOTES.map((n) => `Version ${n.version}`)],
    ];
    for (const [page, texts, more] of on) for (const t of texts) expect(html(page, more), page).toContain(t);
    expect(html('talk')).not.toContain('ADHD');
@@ -330,7 +579,7 @@ index e8ca2bc..fe7e971 100644
  
  it('goes back one page at a time', () => {
 diff --git a/frontend/src/components/PhoneSettings.tsx b/frontend/src/components/PhoneSettings.tsx
-index d0d1845..43ab62d 100644
+index d0d1845..a036c5c 100644
 --- a/frontend/src/components/PhoneSettings.tsx
 +++ b/frontend/src/components/PhoneSettings.tsx
 @@ -4,6 +4,7 @@ import { cloudNames, errorText, openKeyPage } from '../lib/brain';
@@ -397,7 +646,30 @@ index d0d1845..43ab62d 100644
  
    return (
      <aside ref={body} className="jv-drawer ps" role="dialog" aria-modal="true" aria-labelledby="ps-title">
-@@ -201,6 +230,37 @@ export function PhoneSettings(p: Props) {
+@@ -131,7 +160,21 @@ export function PhoneSettings(p: Props) {
+           <>
+             <div className="pu ps-pu"><KeyStep link={link} onSave={p.onSave} /></div>
+             <Card>
+-              <Row name="Gemma on this phone" now={gemma?.state === 'ready' ? 'Ready, works without internet' : 'Private and free, no key. 2.5 GB'} onClick={() => go('gemma')} />
++              <Row
++                name="Gemma on this phone"
++                now={
++                  gemma?.state === 'ready'
++                    ? 'Ready, works without internet'
++                    : gemma?.state === 'loading'
++                      ? `Downloading ${Math.min(100, Math.round((gemma.done ?? 0) * 100))}%`
++                      : gemma?.state === 'waiting'
++                        ? `Waiting… ${Math.min(100, Math.round((gemma.done ?? 0) * 100))}% (tap to switch network)`
++                        : gemma?.state === 'checking'
++                          ? 'Checking the download…'
++                          : 'Private and free, no key. 2.5 GB'
++                }
++                onClick={() => go('gemma')}
++              />
+               <Row name="Another AI" now={link.cloudKey ? 'Key added' : 'Any service with an OpenAI-style address'} onClick={() => go('other')} />
+             </Card>
+           </>
+@@ -201,6 +244,37 @@ export function PhoneSettings(p: Props) {
              <Card>
                <Switch name="Say “Ultron” to start" now="Follow-ups within 30 seconds don’t need it" on={s.wakeWord} onFlip={(on) => update({ wakeWord: on })} />
              </Card>
@@ -435,6 +707,99 @@ index d0d1845..43ab62d 100644
            </>
          )}
  
+@@ -258,9 +332,9 @@ export function PhoneSettings(p: Props) {
+               {!web && <Row name="What’s new" now="What changed in each version" onClick={() => go('notes')} />}
+               <Row name="What you can say" now="Examples for everything Ultron does" onClick={() => go('help')} />
+             </Card>
+-            <Links from={[['problem', 'Report a problem', 'Opens GitHub. Never post your AI keys'], ['privacy', 'Privacy', 'What leaves your phone, and where it goes'], ['star', 'Source code', 'Open source, by Nitish and contributors']]} />
++            <Links from={[['problem', 'Report a problem', 'Opens GitHub. Never post your AI keys'], ['privacy', 'Privacy', 'What leaves your phone, and where it goes'], ['star', 'Source code', 'idk03-max/OpenUltron-tweaks (based on OpenUltron by Nitish)']]} />
+             <h3>Credits</h3>
+-            <Links from={[['instagram', 'Made by Nitish', '@mrashwathama on Instagram'], ...(web ? [] : [['credits', 'Open projects', 'What Pilot builds on'] as ['credits', string, string]])]} />
++            <Links from={[['github', 'GitHub', 'idk03-max'], ...(web ? [] : [['credits', 'Open projects', 'What Pilot builds on'] as ['credits', string, string]])]} />
+             <Reset onReset={p.onReset} />
+           </>
+         )}
+diff --git a/frontend/src/components/PhoneSetup.tsx b/frontend/src/components/PhoneSetup.tsx
+index b87ba69..57d41df 100644
+--- a/frontend/src/components/PhoneSetup.tsx
++++ b/frontend/src/components/PhoneSetup.tsx
+@@ -197,23 +197,33 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
+   const [note, setNote] = useState('');
+   const s = gemma?.state ?? 'none';
+   const pct = Math.min(100, Math.round((gemma?.done ?? 0) * 100));
+-  const get = () => (setNote(''), void gemmaGet().catch((e) => setNote(errorText(e))));
++  const getWifi = () => (setNote(''), void gemmaGet({ allowMetered: false, direct: false }).catch((e) => setNote(errorText(e))));
++  const getDirect = () => (setNote(''), void gemmaGet({ allowMetered: true, direct: true }).catch((e) => setNote(errorText(e))));
+   return (
+     <>
+       <p>Google’s free AI runs inside your phone. It answers and sees pictures without internet, and nothing you say leaves the phone. Cloud keys are smarter and easier on the battery.</p>
+       {gemma?.lowMemory && s !== 'ready' && <p className="pu-warn">This phone has less than 6 GB of memory, so Gemma may be very slow or close by itself. A free key works better here.</p>}
+       {(s === 'none' || s === 'failed') && (
+         <>
+-          {s === 'failed' && !note && <p role="status">The download didn’t finish. Try again.</p>}
+-          <button className="jv-reset jv-go" onClick={get}>Download (2.5 GB, on Wi‑Fi)</button>
++          {s === 'failed' && !note && <p role="status">{gemma?.reason || 'The download didn’t finish. Try again.'}</p>}
++          <button className="jv-reset jv-go" onClick={getWifi}>Download (2.5 GB, on Wi‑Fi)</button>
++          <button className="jv-reset" onClick={getDirect}>Download now (any network)</button>
++          <p className="jv-hint">Stuck at 0% on Wi‑Fi? Use <b>Download now (any network)</b> to bypass Android’s metered Wi‑Fi pause.</p>
+         </>
+       )}
+       {(s === 'loading' || s === 'waiting' || s === 'checking') && (
+         <>
+           <progress max={100} value={s === 'checking' ? 100 : pct} aria-label="Gemma download" />
+           <p role="status">
+-            {s === 'checking' ? 'Checking the download…' : s === 'waiting' ? `Waiting for Wi‑Fi (${pct}%). Already on Wi‑Fi? Your phone may count it as metered, like a hotspot. Set it to “Unmetered” in the phone’s Wi‑Fi settings.` : `${pct}%. You can leave Ultron, it goes on.`}
++            {s === 'checking'
++              ? 'Checking the download…'
++              : s === 'waiting'
++                ? `${gemma?.reason || `Waiting for Wi‑Fi (${pct}%).`} Already on Wi‑Fi? Tap Download now below.`
++                : `${pct}%. Keep Ultron open for direct downloads, or switch back after it finishes.`}
+           </p>
++          {s === 'waiting' && (
++            <button className="jv-reset jv-go" onClick={getDirect}>Download now (any network)</button>
++          )}
+         </>
+       )}
+       {s === 'ready' && (
+@@ -228,6 +238,7 @@ export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; ge
+       {s !== 'none' && s !== 'checking' && (
+         <button className="jv-reset" onClick={() => void gemmaDelete()}>{s === 'ready' ? 'Remove it (frees 2.5 GB)' : 'Cancel'}</button>
+       )}
++      <p className="jv-hint">You can reopen this anytime in Settings → AI and keys → Gemma on this phone.</p>
+       <p role="alert">{note}</p>
+     </>
+   );
+diff --git a/frontend/src/lib/brain.ts b/frontend/src/lib/brain.ts
+index 3ead65f..7523e12 100644
+--- a/frontend/src/lib/brain.ts
++++ b/frontend/src/lib/brain.ts
+@@ -272,7 +272,7 @@ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise
+ }
+ 
+ // ---------------------------------------------------------------------- gemma
+-export type GemmaState = { state: 'none' | 'loading' | 'waiting' | 'checking' | 'ready' | 'failed'; done: number; lowMemory: boolean };
++export type GemmaState = { state: 'none' | 'loading' | 'waiting' | 'checking' | 'ready' | 'failed'; done: number; lowMemory: boolean; reason?: string };
+ export const gemmaState = (): Promise<GemmaState> =>
+   invoke<GemmaState>('plugin:ultronbrain|gemmastatus').catch(() => ({ state: 'none', done: 0, lowMemory: false }) as GemmaState);
+ /** Load Gemma before you ask, when it is the one that will answer. */
+@@ -281,12 +281,13 @@ export async function warmGemma(link: PhoneLink): Promise<void> {
+   if (g.state !== 'ready' || g.lowMemory) return;
+   if (link.gemmaFirst || !navigator.onLine || !cloudNames(link).length) await invoke('plugin:ultronbrain|gemmawarm').catch(() => undefined);
+ }
+-export const gemmaGet = (): Promise<void> => invoke('plugin:ultronbrain|gemmaget');
++export const gemmaGet = (opts?: { allowMetered?: boolean; direct?: boolean }): Promise<void> =>
++  invoke('plugin:ultronbrain|gemmaget', { allowMetered: !!opts?.allowMetered, direct: !!opts?.direct });
+ export const gemmaDelete = (): Promise<void> => invoke('plugin:ultronbrain|gemmadelete');
+-const REPO = 'https://github.com/codeWithNitish01/OpenUltron';
++const REPO = 'https://github.com/idk03-max/OpenUltron-tweaks';
+ /** The pages the web app opens itself; the same addresses as PAGES in BrainPlugin.kt. */
+-const WEB_PAGES = { star: REPO, problem: `${REPO}/issues/new`, privacy: `${REPO}#privacy`, instagram: 'https://www.instagram.com/mrashwathama' };
+-export async function openKeyPage(page: Provider | 'star' | 'problem' | 'releases' | 'privacy' | 'credits' | 'instagram'): Promise<void> {
++const WEB_PAGES = { star: REPO, problem: `${REPO}/issues/new`, privacy: 'https://github.com/codeWithNitish01/OpenUltron#privacy', github: 'https://github.com/idk03-max', instagram: 'https://www.instagram.com/mrashwathama' };
++export async function openKeyPage(page: Provider | 'star' | 'problem' | 'releases' | 'privacy' | 'credits' | 'github' | 'instagram'): Promise<void> {
+   if (!isTauri() && page in WEB_PAGES) window.open(WEB_PAGES[page as keyof typeof WEB_PAGES], '_blank', 'noopener');
+   else await invoke('plugin:ultronbrain|open', { page });
+ }
 diff --git a/frontend/src/lib/language.test.ts b/frontend/src/lib/language.test.ts
 index 27e82bf..5f20b3e 100644
 --- a/frontend/src/lib/language.test.ts
@@ -549,7 +914,7 @@ index 899f8b1..9a033a7 100644
    return ' The user just spoke English: answer this in English only, whatever language was used earlier.';
  }
 diff --git a/frontend/src/pages/UltronPage.tsx b/frontend/src/pages/UltronPage.tsx
-index 52c62db..8def6e8 100644
+index 52c62db..65cad61 100644
 --- a/frontend/src/pages/UltronPage.tsx
 +++ b/frontend/src/pages/UltronPage.tsx
 @@ -7,10 +7,11 @@ import { cameraCommand, checkLink, dropQueue, fetchHistory, hub, hudListening, i
@@ -565,6 +930,17 @@ index 52c62db..8def6e8 100644
  import { SupportBill } from '../components/SupportBill';
  import { tipDue, tipShown } from '../lib/supportStats';
  import { finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
+@@ -49,8 +50,8 @@ import type { ErrorReportInput } from '../lib/errorReport';
+  * neural orb (WebGL, lib/neuralOrb.ts), with the classic canvas web as fallback.
+  */
+ 
+-const REPO = 'github.com/codeWithNitish01/OpenUltron';
+-const INSTAGRAM = 'mrashwathama';
++const REPO = 'github.com/idk03-max/OpenUltron-tweaks';
++const GITHUB_ID = 'idk03-max';
+ 
+ type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
+ type Look = 'orb' | 'humanoid';
 @@ -84,7 +85,7 @@ const isMaleVoice = (id: string) => id[1] === 'm';
  export type Settings = {
    accent: Accent;
@@ -660,6 +1036,33 @@ index 52c62db..8def6e8 100644
          const audio =
            engine === 'kokoro'
              ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
+@@ -1993,7 +2030,7 @@ export function UltronPage() {
+       {/* Credit on every launch and in every screen recording */}
+       <div className="jv-splash" aria-hidden>
+         <div className="jv-brand">U·L·T·R·O·N</div>
+-        <div className="jv-sub">Open Ultron · by Nitish</div>
++        <div className="jv-sub">Open Ultron · idk03-max</div>
+         <div className="jv-sub jv-url">{REPO}</div>
+       </div>
+ 
+@@ -2452,7 +2489,7 @@ export function UltronPage() {
+           <a className="jv-reset" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
+             ⭐ Star on GitHub
+           </a>
+-          <Instagram className="jv-reset" />
++          <GitHubLink className="jv-reset" />
+           <PilotAbout state={pilotCard} onRun={(task) => (setPilotCard(null), ask(task))} />
+         </SupportBill>
+       )}
+@@ -2461,7 +2498,7 @@ export function UltronPage() {
+           <a className="jv-reset" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
+             ⭐ Star on GitHub
+           </a>
+-          <Instagram className="jv-reset" />
++          <GitHubLink className="jv-reset" />
+           <a className="jv-later" href={`https://${REPO}#hall-of-fame`} target="_blank" rel="noopener noreferrer">
+             Supporters join the Hall of fame ♥
+           </a>
 @@ -2581,12 +2618,13 @@ export function UltronPage() {
  
              <label>
@@ -675,6 +1078,41 @@ index 52c62db..8def6e8 100644
                    <option value="pt-BR">Português (Brasil)</option>
                  </select>
                </Tip>
+@@ -2795,7 +2833,7 @@ export function UltronPage() {
+             <fieldset>
+               <legend>Credits</legend>
+               <p className="jv-hint">
+-                Made by Nitish: <Instagram />
++                GitHub: <GitHubLink /> (based on OpenUltron by Nitish)
+               </p>
+               <p className="jv-hint">
+                 Built on OpenJarvis and other open projects:{' '}
+@@ -2822,20 +2860,20 @@ export function UltronPage() {
+   );
+ }
+ 
+-/** The maker's Instagram. On the phone Android opens it: in the Instagram app, or else the browser. */
+-const Instagram = ({ className }: { className?: string }) => (
++/** GitHub profile link. On the phone Android opens it in the browser or GitHub app. */
++const GitHubLink = ({ className }: { className?: string }) => (
+   <a
+     className={className}
+-    href={`https://www.instagram.com/${INSTAGRAM}`}
++    href={`https://github.com/${GITHUB_ID}`}
+     target="_blank"
+     rel="noopener noreferrer"
+     onClick={(e) => {
+       if (!onNativePhone()) return;
+       e.preventDefault();
+-      void openKeyPage('instagram').catch(() => undefined);
++      void openKeyPage('github').catch(() => undefined);
+     }}
+   >
+-    @{INSTAGRAM} on Instagram
++    {GITHUB_ID}
+   </a>
+ );
+ 
 diff --git a/src/ultron/pilot_cursor.py b/src/ultron/pilot_cursor.py
 index e2c0a7b..c868333 100644
 --- a/src/ultron/pilot_cursor.py
