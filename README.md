@@ -1,3 +1,10 @@
+
+## Direct Download (Phone — arm64-v8a)
+
+- **File in this repo:** `OpenUltron-tweaks-arm64-debug.apk` (47 MB, stripped debug symbols from `libultron_phone_lib.so`, zipaligned, V3 debug-signed)
+- **SHA-256:** `6fd007570b524efc9846089393c04087c864878472f532b7d84ed060768a03c3`
+- On Android, open this repo in GitHub → tap `OpenUltron-tweaks-arm64-debug.apk` → **Download raw file**. Uninstall the official OpenUltron app first before installing.
+
 # OpenUltron Custom Tweaks — Status, Patch & Setup Guide
 
 - **Upstream repository:** `https://github.com/codeWithNitish01/OpenUltron`
